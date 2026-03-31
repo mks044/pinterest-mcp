@@ -1,140 +1,102 @@
-"""Pinterest MCP Server — image search for the reel pipeline."""
+"""Pinterest MCP Server — image search for the reel pipeline.
 
-import os
+Uses pinterest-dl (no API key needed) to search Pinterest and get
+full-resolution image URLs.
+"""
+
 import json
 from mcp.server.fastmcp import FastMCP
-import httpx
-
-PINTEREST_API = "https://api.pinterest.com/v5"
+from pinterest_dl import PinterestDL
 
 mcp = FastMCP("pinterest")
 
 
-def _get_token() -> str:
-    token = os.environ.get("PINTEREST_ACCESS_TOKEN", "")
-    if not token:
-        raise RuntimeError(
-            "PINTEREST_ACCESS_TOKEN not set. "
-            "Get one at https://developers.pinterest.com/apps/"
-        )
-    return token
-
-
-def _headers() -> dict:
-    return {"Authorization": f"Bearer {_get_token()}"}
-
-
 @mcp.tool()
-async def pinterest_search(query: str, limit: int = 25) -> str:
-    """Search Pinterest for images by keyword. Returns image URLs at multiple sizes.
+def pinterest_search(
+    query: str, limit: int = 10, min_width: int = 1080, min_height: int = 1080
+) -> str:
+    """Search Pinterest for images by keyword. Returns original full-res image URLs.
 
     Args:
         query: Search term (e.g. "morning routine aesthetic", "cluttered desk frustration")
-        limit: Number of results (1-50, default 25)
+        limit: Number of results (default 10)
+        min_width: Minimum image width in pixels (default 1080)
+        min_height: Minimum image height in pixels (default 1080)
     """
-    limit = max(1, min(50, limit))
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.get(
-            f"{PINTEREST_API}/search/partner/pins",
-            headers=_headers(),
-            params={
-                "term": query,
-                "country_code": "US",
-                "limit": limit,
-            },
-        )
-        if resp.status_code == 403:
-            # partner endpoint may not be available, fall back to user search
-            resp = await client.get(
-                f"{PINTEREST_API}/search/pins",
-                headers=_headers(),
-                params={"query": query, "bookmark": ""},
-            )
-        resp.raise_for_status()
-        data = resp.json()
+    api = PinterestDL.with_api()
+    results = api.search(query, num=limit, min_resolution=(min_width, min_height))
 
-    results = []
-    for pin in data.get("items", []):
-        images = pin.get("media", {}).get("images", {})
-        # grab the largest available image
-        best_url = None
-        for size_key in ["1200x", "600x", "400x300", "150x150"]:
-            if size_key in images:
-                best_url = images[size_key].get("url")
-                break
-
-        results.append({
-            "id": pin.get("id"),
-            "title": pin.get("title"),
-            "description": pin.get("description", "")[:200],
-            "image_url": best_url,
-            "all_sizes": {k: v.get("url") for k, v in images.items()},
+    pins = []
+    for r in results:
+        pins.append({
+            "id": r.id,
+            "image_url": r.src,
+            "pin_url": r.origin,
+            "alt_text": r.alt or "",
+            "resolution": list(r.resolution) if r.resolution else None,
         })
 
-    return json.dumps(results, indent=2)
+    return json.dumps(pins, indent=2)
 
 
 @mcp.tool()
-async def pinterest_pin(pin_id: str) -> str:
-    """Get full details for a specific Pinterest pin.
+def pinterest_download(
+    query: str, output_dir: str, limit: int = 10, min_width: int = 1080, min_height: int = 1080
+) -> str:
+    """Search Pinterest and download images directly to a folder.
 
     Args:
-        pin_id: The numeric Pinterest pin ID.
+        query: Search term
+        output_dir: Directory to save images to (e.g. "~/Documents/reels/2026-03-31_my-reel/images/")
+        limit: Number of images to download (default 10)
+        min_width: Minimum image width in pixels (default 1080)
+        min_height: Minimum image height in pixels (default 1080)
     """
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.get(
-            f"{PINTEREST_API}/pins/{pin_id}",
-            headers=_headers(),
-        )
-        resp.raise_for_status()
-        data = resp.json()
+    import os
+    output_dir = os.path.expanduser(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
 
-    images = data.get("media", {}).get("images", {})
-    return json.dumps({
-        "id": data.get("id"),
-        "title": data.get("title"),
-        "description": data.get("description"),
-        "link": data.get("link"),
-        "image_url": images.get("1200x", images.get("600x", {})).get("url"),
-        "all_sizes": {k: v.get("url") for k, v in images.items()},
-        "board_id": data.get("board_id"),
-        "created_at": data.get("created_at"),
-    }, indent=2)
+    api = PinterestDL.with_api()
+    results = api.search_and_download(
+        query=query,
+        output_dir=output_dir,
+        num=limit,
+        min_resolution=(min_width, min_height),
+    )
+
+    downloaded = []
+    for r in results:
+        downloaded.append({
+            "id": r.id,
+            "image_url": r.src,
+            "local_path": str(r.local_path) if r.local_path else None,
+            "resolution": list(r.resolution) if r.resolution else None,
+        })
+
+    return json.dumps(downloaded, indent=2)
 
 
 @mcp.tool()
-async def pinterest_board_pins(board_id: str, limit: int = 25) -> str:
-    """List pins from a specific Pinterest board. Useful for pulling from curated mood boards.
+def pinterest_board(url: str, limit: int = 25) -> str:
+    """Scrape pins from a Pinterest board URL. Useful for pulling from curated mood boards.
 
     Args:
-        board_id: The Pinterest board ID (numeric).
-        limit: Number of pins to return (1-250, default 25).
+        url: Full Pinterest board URL (e.g. "https://www.pinterest.com/username/board-name/")
+        limit: Number of pins to return (default 25)
     """
-    limit = max(1, min(250, limit))
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.get(
-            f"{PINTEREST_API}/boards/{board_id}/pins",
-            headers=_headers(),
-            params={"page_size": limit},
-        )
-        resp.raise_for_status()
-        data = resp.json()
+    api = PinterestDL.with_api()
+    results = api.scrape(url, num=limit, min_resolution=(0, 0))
 
-    results = []
-    for pin in data.get("items", []):
-        images = pin.get("media", {}).get("images", {})
-        best_url = None
-        for size_key in ["1200x", "600x", "400x300", "150x150"]:
-            if size_key in images:
-                best_url = images[size_key].get("url")
-                break
-        results.append({
-            "id": pin.get("id"),
-            "title": pin.get("title"),
-            "image_url": best_url,
+    pins = []
+    for r in results:
+        pins.append({
+            "id": r.id,
+            "image_url": r.src,
+            "pin_url": r.origin,
+            "resolution": list(r.resolution) if r.resolution else None,
         })
 
-    return json.dumps(results, indent=2)
+    return json.dumps(pins, indent=2)
 
 
 if __name__ == "__main__":
